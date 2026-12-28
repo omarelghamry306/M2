@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>M² Mental Math</title>
+<meta name="claude:search" content="M² Mental Math is a one-screen arithmetic trainer for phones. Solve each problem to get the next one while a stopwatch times you, with optional decimals and difficulty levels.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="M²">
+<meta name="theme-color" content="#111114">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<style>
+  * { box-sizing:border-box; margin:0; }
+  html, body { height:100%; overflow:hidden; overscroll-behavior:none; background:#111114; color:#f2f2f4; font-family:system-ui,sans-serif; }
+  main { position:fixed; inset:0; max-width:460px; margin:0 auto; display:flex; flex-direction:column; gap:1.2vh;
+    padding:max(10px,env(safe-area-inset-top)) 14px max(10px,env(safe-area-inset-bottom)); text-align:center; }
+  header { display:flex; justify-content:space-between; align-items:center; }
+  .logo { font-weight:800; font-size:26px; color:#8ea6ff; }
+  #clock { font-size:24px; font-variant-numeric:tabular-nums; }
+  button, select { font:inherit; color:inherit; background:#202026; border:0; border-radius:12px; touch-action:manipulation; -webkit-user-select:none; user-select:none; }
+  #menu { font-size:22px; width:44px; height:40px; }
+  .stats { display:flex; justify-content:space-around; color:#9c9ca6; font-size:13px; }
+  .stats b { color:#f2f2f4; font-size:16px; }
+  .screen { flex:1; min-height:0; display:flex; flex-direction:column; justify-content:center; gap:1vh; }
+  #problem { font-size:min(12vw,8vh,54px); font-weight:700; white-space:nowrap; }
+  #answer { font-size:min(10vw,6vh,42px); height:1.5em; line-height:1.5em; border-bottom:3px solid #8ea6ff; margin:0 40px; white-space:nowrap; overflow:hidden; }
+  #feedback { height:1.4em; font-weight:600; color:#ff7b6b; }
+  #feedback.good { color:#4ccb78; }
+  #pad { height:46%; display:grid; grid-template-columns:repeat(3,1fr); grid-template-rows:repeat(5,1fr); gap:8px; }
+  #pad button { font-size:min(7vw,3.6vh,28px); min-height:0; }
+  #pad button:active { background:#34343d; }
+  #pad .enter { grid-column:1 / -1; background:#8ea6ff; color:#111114; font-weight:700; }
+  #sheet { position:fixed; inset:0; background:#111114f2; display:flex; align-items:center; justify-content:center; padding:20px; }
+  #sheet[hidden] { display:none; }
+  .card { width:100%; max-width:380px; display:flex; flex-direction:column; gap:2vh; }
+  .row { display:flex; justify-content:space-between; align-items:center; }
+  select, .card button { padding:10px 14px; }
+  input[type=checkbox] { width:20px; height:20px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<main>
+  <header><span class="logo">M²</span><span id="clock">0.0 s</span><button id="menu" aria-label="Settings">⚙</button></header>
+  <div class="stats"><span>Solved <b id="solved">0</b></span><span>Streak <b id="streak">0</b></span><span>Average <b id="avg">–</b></span></div>
+  <div class="screen">
+    <div id="problem"></div>
+    <div id="answer" aria-label="Your answer"></div>
+    <div id="feedback" role="status"></div>
+  </div>
+  <div id="pad"></div>
+</main>
+
+<div id="sheet" hidden>
+  <div class="card">
+    <label class="row">Difficulty
+      <select id="difficulty"><option value="adaptive">Adaptive</option><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select>
+    </label>
+    <div class="row">Operations
+      <span><label><input type="checkbox" data-op="+"> +</label>&nbsp; <label><input type="checkbox" data-op="-"> −</label>&nbsp; <label><input type="checkbox" data-op="*"> ×</label>&nbsp; <label><input type="checkbox" data-op="/"> ÷</label></span>
+    </div>
+    <label class="row">Decimals <input type="checkbox" id="decimals"></label>
+    <div class="row">Best streak <b id="best">0</b></div>
+    <div class="row"><button id="reset">Reset stats</button><button id="close">Done</button></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+const STORE_KEY = "m2.v1";
+const FRESH = { solved: 0, streak: 0, best: 0, totalMs: 0, level: 2, run: 0 };
+const DEFAULTS = { difficulty: "adaptive", ops: ["+", "-", "*", "/"], decimals: false };
+const FIXED_LEVEL = { easy: 1, medium: 3, hard: 5 };
+
+// Operand ranges for levels 1–5. mul: [a, b]. div: [divisor, quotient].
+const LEVELS = [
+  { add: [10, 50],   mul: [[2, 9],   [2, 12]],  div: [[2, 9],   [2, 12]] },
+  { add: [10, 99],   mul: [[11, 30], [3, 9]],   div: [[3, 9],   [11, 30]] },
+  { add: [25, 499],  mul: [[12, 99], [3, 9]],   div: [[3, 12],  [12, 60]] },
+  { add: [100, 999], mul: [[12, 99], [11, 25]], div: [[11, 25], [12, 60]] },
+  { add: [100, 999], mul: [[21, 99], [21, 99]], div: [[12, 49], [21, 99]] }
+];
+
+const $ = id => document.getElementById(id);
+let state = { ...DEFAULTS, ...FRESH };
+try { Object.assign(state, JSON.parse(localStorage.getItem(STORE_KEY))); } catch {}
+let problem, typed = "", missed = false, startedAt, hiddenAt = null;
+
+function save() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch {}
+}
+
+const rand = ([min, max]) => min + Math.floor(Math.random() * (max - min + 1));
+
+// A random value in tenths that is not a whole number.
+function randomTenths([min, max]) {
+  let n;
+  do { n = rand([min * 10, max * 10]); } while (n % 10 === 0);
+  return n;
+}
+
+// All arithmetic uses integers (tenths when decimals are on) to avoid float errors.
+function makeProblem() {
+  const range = LEVELS[(FIXED_LEVEL[state.difficulty] || state.level) - 1];
+  const op = state.ops[rand([0, state.ops.length - 1])];
+  const scale = state.decimals ? 10 : 1;
+  const pick = state.decimals ? randomTenths : rand;
+  const show = n => (n / scale).toFixed(scale === 1 ? 0 : 1);
+
+  if (op === "+" || op === "-") {
+    let a = pick(range.add), b = pick(range.add);
+    if (op === "-" && b > a) [a, b] = [b, a];   // never negative
+    const sign = op === "+" ? "+" : "−";
+    return { text: `${show(a)} ${sign} ${show(b)}`, answer: (op === "+" ? a + b : a - b) / scale };
+  }
+  if (op === "*") {
+    const a = pick(range.mul[0]), b = rand(range.mul[1]);
+    return { text: `${show(a)} × ${b}`, answer: a * b / scale };
+  }
+  // Division: choose divisor and quotient, then multiply to get the dividend.
+  const divisor = rand(range.div[0]), quotient = pick(range.div[1]);
+  return { text: `${show(divisor * quotient)} ÷ ${divisor}`, answer: quotient / scale };
+}
+
+function nextProblem() {
+  const previous = problem && problem.text;
+  do { problem = makeProblem(); } while (problem.text === previous);
+  typed = "";
+  missed = false;
+  startedAt = performance.now();
+  $("clock").textContent = "0.0 s";
+  $("problem").textContent = problem.text;
+  render();
+}
+
+function render() {
+  $("answer").textContent = typed;
+  $("solved").textContent = state.solved;
+  $("streak").textContent = state.streak;
+  $("best").textContent = state.best;
+  $("avg").textContent = state.solved ? (state.totalMs / state.solved / 1000).toFixed(1) + " s" : "–";
+}
+
+function feedback(message, good) {
+  $("feedback").textContent = message;
+  $("feedback").className = good ? "good" : "";
+}
+
+// The next problem appears only after a correct answer.
+function submit() {
+  const value = Number(typed);
+  if (typed === "" || !Number.isFinite(value)) return;
+
+  if (Math.abs(value - problem.answer) > 1e-9) {
+    missed = true;
+    state.streak = state.run = 0;
+    typed = "";
+    feedback("✗ Try again", false);
+    render();
+    save();
+    return;
+  }
+
+  const ms = performance.now() - startedAt;
+  state.solved++;
+  state.totalMs += ms;
+  if (!missed) {
+    state.streak++;
+    state.best = Math.max(state.best, state.streak);
+  }
+  adapt(!missed);
+  feedback(`✓ Correct in ${(ms / 1000).toFixed(1)} s`, true);
+  nextProblem();
+  save();
+}
+
+// Three first-try answers in a row go up a level; a missed problem goes down one.
+function adapt(firstTry) {
+  if (state.difficulty !== "adaptive") return;
+  if (!firstTry) {
+    state.run = 0;
+    state.level = Math.max(1, state.level - 1);
+  } else if (++state.run >= 3) {
+    state.run = 0;
+    state.level = Math.min(5, state.level + 1);
+  }
+}
+
+function press(key) {
+  if (key === "Enter") return submit();
+  if (key === "⌫") typed = typed.slice(0, -1);
+  else if (typed.length < 9 && !(key === "." && typed.includes("."))) typed += key;
+  render();
+}
+
+["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "⌫", "Enter"].forEach(key => {
+  const button = document.createElement("button");
+  button.textContent = key;
+  if (key === "Enter") button.className = "enter";
+  button.addEventListener("click", () => { press(key); button.blur(); });
+  $("pad").append(button);
+});
+
+document.addEventListener("keydown", event => {
+  if (!$("sheet").hidden || event.ctrlKey || event.metaKey) return;
+  const key = event.key === "Backspace" ? "⌫" : event.key === "," ? "." : event.key;
+  if (/^([0-9.]|⌫|Enter)$/.test(key)) { event.preventDefault(); press(key); }
+});
+
+// The stopwatch pauses while settings are open or the app is in the background.
+function pause() { if (hiddenAt === null) hiddenAt = performance.now(); }
+function resume() {
+  if (hiddenAt === null || document.hidden || !$("sheet").hidden) return;
+  startedAt += performance.now() - hiddenAt;
+  hiddenAt = null;
+}
+document.addEventListener("visibilitychange", () => document.hidden ? pause() : resume());
+setInterval(() => {
+  if (hiddenAt === null) $("clock").textContent = ((performance.now() - startedAt) / 1000).toFixed(1) + " s";
+}, 100);
+
+$("menu").onclick = () => {
+  pause();
+  $("difficulty").value = state.difficulty;
+  $("decimals").checked = state.decimals;
+  document.querySelectorAll("[data-op]").forEach(box => box.checked = state.ops.includes(box.dataset.op));
+  $("sheet").hidden = false;
+};
+
+// A new problem is made only if a setting actually changed.
+$("close").onclick = () => {
+  const ops = [...document.querySelectorAll("[data-op]:checked")].map(box => box.dataset.op);
+  const next = { difficulty: $("difficulty").value, decimals: $("decimals").checked, ops: ops.length ? ops : state.ops };
+  const changed = Object.keys(next).some(k => String(next[k]) !== String(state[k]));
+  Object.assign(state, next);
+  $("sheet").hidden = true;
+  if (changed) { hiddenAt = null; feedback("", true); nextProblem(); } else resume();
+  save();
+};
+
+let armed = false;
+$("reset").onclick = () => {
+  if (!armed) {
+    armed = true;
+    $("reset").textContent = "Tap again to reset";
+    setTimeout(() => { armed = false; $("reset").textContent = "Reset stats"; }, 3000);
+    return;
+  }
+  Object.assign(state, FRESH);
+  armed = false;
+  $("reset").textContent = "Reset stats";
+  save();
+  render();
+};
+
+nextProblem();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
